@@ -1,0 +1,998 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dynamische Skalierung</title>
+<meta name="description" content="Projekt: Dynamische Skalierung einer Cloud-Webapplikation – Autoscaling & Monitoring mit AWS.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<!--
+  -- 26.11.26 claude: Webapplikation für das Projekt "Dynamische Skalierung".
+  -- 03.12.26 claude: Live-Modus mit Backend (server.js): echte Instanzen, CPU, Lastgenerator, Verteilung durch den ALB.
+  Backend (server.js auf EC2): GET /api/health  -> Health Check + Konfiguration
+                               GET /api/fib?n=35 -> {"n":35,"result":9227465,"ms":81,"instance":"i-..."}
+                               GET /api/stats    -> {"instance":"i-...","cpu":87,"rps":12.4,"active":2,"queued":5,...}
+  Ist kein Backend erreichbar, rechnet die Seite im Browser (Web Worker) und das Autoscaling wird simuliert.
+-->
+<style>
+:root{
+  --bg:#f7f5f0; --bg-2:#efece4; --surface:#ffffff; --ink:#1b1d22; --ink-2:#55596273; --muted:#666b75;
+  --line:#e3dfd5; --accent:#c8692b; --accent-soft:#f6e4d6; --teal:#1f7a74; --teal-soft:#d9ecea;
+  --danger:#b4433a; --ok:#2f7d4f; --shadow:0 1px 2px rgba(20,20,30,.04),0 8px 30px rgba(20,20,30,.06);
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#121417; --bg-2:#171a1e; --surface:#1c1f24; --ink:#eceae4; --muted:#9aa0a9;
+    --line:#2b2f36; --accent:#e08a4c; --accent-soft:#3a2a1f; --teal:#4fb3aa; --teal-soft:#1d3331;
+    --danger:#e0706a; --ok:#5fbf86; --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 30px rgba(0,0,0,.3);
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#121417; --bg-2:#171a1e; --surface:#1c1f24; --ink:#eceae4; --muted:#9aa0a9;
+  --line:#2b2f36; --accent:#e08a4c; --accent-soft:#3a2a1f; --teal:#4fb3aa; --teal-soft:#1d3331;
+  --danger:#e0706a; --ok:#5fbf86; --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 30px rgba(0,0,0,.3);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+h1,h2,h3{font-family:Fraunces,Georgia,serif;font-weight:600;letter-spacing:-.01em;margin:0}
+a{color:inherit}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace}
+.eyebrow{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);font-weight:600}
+section{padding:96px 0;border-top:1px solid var(--line)}
+.sec-head{max-width:640px;margin-bottom:48px}
+.sec-head h2{font-size:clamp(30px,4vw,42px);margin:10px 0 14px}
+.sec-head p{color:var(--muted);margin:0}
+
+/* Nav */
+nav{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-family:Fraunces,serif;font-weight:600;font-size:18px;text-decoration:none}
+.brand-mark{width:28px;height:28px;border-radius:8px;background:var(--ink);display:grid;place-items:center}
+.brand-mark span{display:block;width:4px;background:var(--bg);border-radius:2px;margin:0 1px}
+.nav-links{display:flex;gap:28px;font-size:14px;color:var(--muted)}
+.nav-links a{text-decoration:none}.nav-links a:hover{color:var(--ink)}
+.theme-btn{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;width:36px;height:36px;cursor:pointer;font-size:15px}
+
+/* Hero */
+.hero{padding:96px 0 104px;border:0}
+.hero-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:64px;align-items:center}
+.hero h1{font-size:clamp(40px,6vw,68px);line-height:1.04;margin:18px 0 22px}
+.hero h1 em{font-style:italic;color:var(--accent);font-weight:400}
+.hero p.lead{font-size:19px;color:var(--muted);max-width:520px;margin:0 0 32px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:6px 14px;font-size:13px;color:var(--muted)}
+.chip b{color:var(--ink);font-weight:600}
+.btn{display:inline-flex;align-items:center;gap:8px;border:0;border-radius:999px;padding:12px 22px;font:600 14px Inter,sans-serif;cursor:pointer;text-decoration:none;transition:transform .15s,background .15s}
+.btn:active{transform:scale(.97)}
+.btn-primary{background:var(--ink);color:var(--bg)}
+.btn-ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.btn-accent{background:var(--accent);color:#fff}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.hero-cta{display:flex;gap:12px;margin-bottom:36px;flex-wrap:wrap}
+
+.hero-card{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:26px;box-shadow:var(--shadow)}
+.hero-card .top{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--muted);margin-bottom:22px}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-right:6px;box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 20%,transparent);animation:pulse 2s infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--ok) 0%,transparent)}}
+.mini-bars{display:flex;align-items:flex-end;gap:10px;height:150px;border-bottom:1px solid var(--line);padding-bottom:10px}
+.mini-bar{flex:1;border-radius:6px 6px 2px 2px;background:var(--teal-soft);position:relative;transition:height .8s cubic-bezier(.4,0,.2,1),opacity .6s}
+.mini-bar i{position:absolute;left:0;right:0;bottom:0;border-radius:6px 6px 2px 2px;background:var(--teal);transition:height .8s cubic-bezier(.4,0,.2,1)}
+.mini-bar.off{opacity:.18}
+.hero-card .foot{display:flex;justify-content:space-between;margin-top:16px;font-size:13px;color:var(--muted)}
+.hero-card .foot b{display:block;font-family:Fraunces,serif;font-size:26px;color:var(--ink);font-weight:600}
+
+/* Flow */
+.flow{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;position:relative}
+.step{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:24px;position:relative}
+.step .num{font-family:Fraunces,serif;font-size:14px;color:var(--accent);font-style:italic}
+.step h3{font-size:20px;margin:8px 0 8px}
+.step p{font-size:14px;color:var(--muted);margin:0}
+.step .ic{width:42px;height:42px;border-radius:12px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;margin-bottom:16px}
+.step:not(:last-child)::after{content:"";position:absolute;right:-13px;top:44px;width:10px;height:10px;border-top:2px solid var(--line);border-right:2px solid var(--line);transform:rotate(45deg);z-index:1;background:var(--bg)}
+.idea{margin-top:28px;display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.note{background:var(--bg-2);border-radius:16px;padding:22px 24px;font-size:15px;color:var(--muted)}
+.note b{color:var(--ink)}
+
+/* Panels */
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow);overflow:hidden}
+.panel-head{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:18px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.panel-head .title{font-weight:600}
+.status{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px}
+.status .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.status.server .dot{background:var(--ok)}
+
+/* Fibonacci */
+.fib-body{display:grid;grid-template-columns:1fr 300px}
+.fib-list{padding:12px 24px 24px}
+.fib-row{display:grid;grid-template-columns:28px 90px 1fr auto;gap:14px;align-items:center;padding:14px 0;border-bottom:1px solid var(--line)}
+.fib-row:last-child{border-bottom:0}
+.fib-row .idx{font-family:Fraunces,serif;font-style:italic;color:var(--muted)}
+.fib-row input{width:100%;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:10px;padding:8px 12px;font:500 15px "JetBrains Mono",monospace}
+.fib-row input:focus{outline:2px solid var(--accent);outline-offset:1px}
+.fib-res{min-width:0}
+.fib-res .val{font-family:"JetBrains Mono",monospace;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fib-res .meta{font-size:12px;color:var(--muted)}
+.progress{height:4px;border-radius:2px;background:var(--bg-2);overflow:hidden;margin-top:6px}
+.progress i{display:block;height:100%;width:0;background:var(--accent);border-radius:2px}
+.progress.run i{width:40%;animation:slide 1.1s infinite ease-in-out}
+.progress.done i{width:100%;background:var(--teal);animation:none}
+@keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(260%)}}
+.badge{font-size:12px;padding:3px 10px;border-radius:999px;background:var(--bg-2);color:var(--muted);white-space:nowrap}
+.badge.run{background:var(--accent-soft);color:var(--accent)}
+.badge.done{background:var(--teal-soft);color:var(--teal)}
+.rm{border:0;background:none;color:var(--muted);cursor:pointer;font-size:18px;border-radius:8px;height:32px}
+.rm:hover{background:var(--bg-2);color:var(--danger)}
+.fib-side{border-left:1px solid var(--line);padding:24px;background:var(--bg-2);display:flex;flex-direction:column;gap:20px}
+.fib-side .stat b{display:block;font-family:Fraunces,serif;font-size:30px;font-weight:600}
+.fib-side .stat span{font-size:13px;color:var(--muted)}
+.presets{display:flex;flex-wrap:wrap;gap:6px}
+.presets button{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:8px;padding:5px 10px;font-size:13px;cursor:pointer}
+.presets button:hover{border-color:var(--accent)}
+.fib-actions{display:flex;gap:10px;padding:16px 24px;border-top:1px solid var(--line);flex-wrap:wrap}
+.hint{font-size:13px;color:var(--muted)}
+
+/* Simulation */
+.sim-grid{display:grid;grid-template-columns:1fr 320px}
+.sim-chart{padding:20px 24px 12px}
+canvas{width:100%;height:280px;display:block}
+.legend{display:flex;gap:18px;font-size:13px;color:var(--muted);margin-top:8px;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.sim-ctrl{border-left:1px solid var(--line);padding:24px;display:flex;flex-direction:column;gap:22px;background:var(--bg-2)}
+.kpis{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.kpi{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.kpi span{font-size:12px;color:var(--muted)}
+.kpi b{display:block;font-family:Fraunces,serif;font-size:24px;font-weight:600}
+label.rng{font-size:13px;color:var(--muted);display:block}
+label.rng b{color:var(--ink)}
+input[type=range]{width:100%;accent-color:var(--accent);margin-top:8px}
+.alarm{font-size:13px;border-radius:10px;padding:10px 12px;background:var(--surface);border:1px solid var(--line);color:var(--muted)}
+.alarm.high{border-color:var(--danger);color:var(--danger)}
+.alarm.low{border-color:var(--teal);color:var(--teal)}
+.instances{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px;padding:20px 24px 24px;border-top:1px solid var(--line)}
+.inst{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--bg);font-size:12px;transition:opacity .4s,border-color .3s}
+.inst .id{font-family:"JetBrains Mono",monospace;font-size:12px}
+.inst .st{color:var(--muted);margin:2px 0 8px}
+.inst .cpu{height:6px;border-radius:3px;background:var(--bg-2);overflow:hidden}
+.inst .cpu i{display:block;height:100%;background:var(--teal);transition:width .5s,background .3s}
+.inst.pending{border-style:dashed;opacity:.7}
+.inst.pending .st{color:var(--accent)}
+.inst.draining{opacity:.45}
+.log{max-height:150px;overflow:auto;font:12px/1.7 "JetBrains Mono",monospace;color:var(--muted);padding:14px 24px;border-top:1px solid var(--line);background:var(--bg)}
+.log div span{color:var(--accent)}
+
+/* Stack */
+.stack{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+.tool{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px;transition:transform .2s,box-shadow .2s}
+.tool:hover{transform:translateY(-3px);box-shadow:var(--shadow)}
+.tool .tag{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.tool h3{font-size:19px;margin:6px 0 6px}
+.tool p{margin:0;font-size:14px;color:var(--muted)}
+
+/* Deliverables */
+.deliv{display:grid;grid-template-columns:repeat(2,1fr);gap:0 48px;counter-reset:d}
+.deliv li{list-style:none;display:flex;gap:18px;padding:20px 0;border-bottom:1px solid var(--line)}
+.deliv li::before{counter-increment:d;content:counter(d,decimal-leading-zero);font-family:Fraunces,serif;font-style:italic;color:var(--accent);font-size:18px;min-width:28px}
+.deliv h3{font-size:18px;margin:0 0 2px}
+.deliv p{margin:0;font-size:14px;color:var(--muted)}
+.goal{margin-top:48px;background:var(--ink);color:var(--bg);border-radius:20px;padding:40px 44px;display:grid;grid-template-columns:auto 1fr;gap:32px;align-items:center}
+.goal .eyebrow{color:var(--accent)}
+.goal p{font-family:Fraunces,serif;font-size:clamp(20px,2.4vw,26px);line-height:1.4;margin:0}
+
+/* Team */
+.team{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.member{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:28px;display:flex;align-items:center;gap:18px}
+.avatar{width:56px;height:56px;border-radius:50%;display:grid;place-items:center;font-family:Fraunces,serif;font-size:20px;font-weight:600;color:#fff}
+.member h3{font-size:20px}
+.member p{margin:0;font-size:13px;color:var(--muted)}
+
+/* -- 26.11.26 claude: Automatik & Scroll-Animationen */
+.auto-bar{display:flex;align-items:center;gap:12px;padding:16px 24px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+.auto-bar .live-dot{flex:none}
+.auto-bar .countdown{margin-left:auto;height:4px;width:120px;border-radius:2px;background:var(--bg-2);overflow:hidden}
+.auto-bar .countdown i{display:block;height:100%;width:0;background:var(--accent)}
+.phase{display:flex;flex-direction:column;gap:8px}
+.phase-steps{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.phase-steps span{height:4px;border-radius:2px;background:var(--line);transition:background .4s}
+.phase-steps span.on{background:var(--accent)}
+.phase-name{font-size:13px;color:var(--muted)}.phase-name b{color:var(--ink)}
+.meter{height:8px;border-radius:4px;background:var(--surface);border:1px solid var(--line);overflow:hidden;margin-top:8px}
+.meter i{display:block;height:100%;background:var(--accent);transition:width .8s}
+.reveal{opacity:0;transform:translateY(28px);transition:opacity .8s ease,transform .8s cubic-bezier(.2,.7,.2,1)}
+.reveal.in{opacity:1;transform:none}
+.stagger>*{opacity:0;transform:translateY(18px);transition:opacity .6s ease,transform .6s ease}
+.stagger.in>*{opacity:1;transform:none}
+.stagger.in>*:nth-child(2){transition-delay:.08s}.stagger.in>*:nth-child(3){transition-delay:.16s}.stagger.in>*:nth-child(4){transition-delay:.24s}
+.stagger.in>*:nth-child(5){transition-delay:.32s}.stagger.in>*:nth-child(6){transition-delay:.4s}.stagger.in>*:nth-child(7){transition-delay:.48s}.stagger.in>*:nth-child(8){transition-delay:.56s}
+.fib-row{animation:rowIn .5s ease both}
+@keyframes rowIn{from{opacity:0;transform:translateX(-10px)}}
+@media (prefers-reduced-motion:reduce){.reveal,.stagger>*{opacity:1;transform:none}}
+
+/* -- 03.12.26 claude: Lastgenerator, Instanz-Verteilung, Live-Modus */
+.lg-grid{display:grid;grid-template-columns:320px 1fr}
+.lg-ctrl{padding:24px;display:flex;flex-direction:column;gap:22px;background:var(--bg-2);border-right:1px solid var(--line)}
+.lg-stats{padding:24px;display:flex;flex-direction:column;gap:22px;min-width:0}
+.kpis.four{grid-template-columns:repeat(4,1fr)}
+.lg-actions{display:flex;gap:10px;flex-wrap:wrap}
+.dual{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.dual input{width:100%}
+.dist-head{font-size:13px;color:var(--muted);display:flex;justify-content:space-between}
+.dist{display:flex;flex-direction:column;gap:10px;margin-top:10px}
+.dist-row{display:grid;grid-template-columns:130px 1fr 52px;gap:12px;align-items:center;font-size:13px}
+.dist-row .mono{text-align:right;color:var(--muted)}
+.dist-bar{height:10px;border-radius:5px;background:var(--bg-2);overflow:hidden}
+.dist-bar i{display:block;height:100%;border-radius:5px;transition:width .5s}
+.ichip{display:inline-flex;align-items:center;gap:6px;font-family:"JetBrains Mono",monospace;font-size:12px;white-space:nowrap}
+.ichip::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--c)}
+.empty{font-size:13px;color:var(--muted)}
+.status.live .dot,.status.run .dot{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
+.status.run .dot{background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent);animation:pulse 1.2s infinite}
+.inst{border-left-width:3px}
+.inst .sub{font-size:11px;color:var(--muted);margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mode-note{margin-top:14px;font-size:13px;border:1px dashed var(--line);border-radius:10px;padding:10px 12px;color:var(--muted)}
+.mode-note code{font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--ink)}
+.hidden{display:none!important}
+
+footer{border-top:1px solid var(--line);padding:36px 0;font-size:13px;color:var(--muted)}
+footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+
+@media (max-width:920px){
+  .hero-grid,.fib-body,.sim-grid,.idea,.lg-grid{grid-template-columns:1fr}
+  .lg-ctrl{border-right:0;border-bottom:1px solid var(--line)}
+  .kpis.four{grid-template-columns:1fr 1fr}
+  .flow,.stack{grid-template-columns:1fr 1fr}
+  .step:not(:last-child)::after{display:none}
+  .fib-side,.sim-ctrl{border-left:0;border-top:1px solid var(--line)}
+  .team{grid-template-columns:1fr}
+  .deliv{grid-template-columns:1fr}
+  .nav-links{display:none}
+  .goal{grid-template-columns:1fr;padding:32px 28px}
+}
+@media (max-width:560px){
+  .wrap{padding:0 16px}
+  section{padding:72px 0}
+  .flow,.stack{grid-template-columns:1fr}
+  .fib-row{grid-template-columns:22px 64px 1fr}
+  .fib-row .badge{display:none}
+  canvas{height:220px}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a href="#top" class="brand"><span class="brand-mark"><span style="height:8px"></span><span style="height:13px"></span><span style="height:18px"></span></span>ScaleLab</a>
+    <div class="nav-links">
+      <a href="#idee">Idee</a><a href="#fibonacci">Fibonacci</a><a href="#lasttest">Lasttest</a><a href="#autoscaling">Autoscaling</a><a href="#stack">Technologie</a><a href="#ergebnisse">Ergebnisse</a><a href="#team">Team</a>
+    </div>
+    <button class="theme-btn" id="themeBtn" aria-label="Farbschema wechseln">◐</button>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap hero-grid">
+    <div>
+      <div class="eyebrow">Fokusthema · Autoscaling &amp; Monitoring</div>
+      <h1>Dynamische Skalierung einer <em>Cloud-Webapplikation</em></h1>
+      <p class="lead">Eine Webapplikation auf AWS, die sich selbst anpasst: Steigt der Besucherandrang, starten automatisch neue Server – sinkt er, werden sie wieder heruntergefahren.</p>
+      <div class="hero-cta">
+        <a href="#fibonacci" class="btn btn-primary">Zu den Berechnungen →</a>
+        <a href="#autoscaling" class="btn btn-ghost">Autoscaling ansehen</a>
+      </div>
+      <div class="chips">
+        <span class="chip"><b>EC2</b> Instanzen</span>
+        <span class="chip"><b>ALB</b> Load Balancer</span>
+        <span class="chip"><b>CloudWatch</b> Monitoring</span>
+        <span class="chip"><b>Terraform</b> IaC</span>
+      </div>
+    </div>
+    <div class="hero-card" aria-hidden="true">
+      <div class="top"><span><span class="live-dot"></span><span id="heroMode">Auto Scaling Group</span></span><span class="mono" id="heroRegion">eu-central-1</span></div>
+      <div class="mini-bars" id="miniBars"></div>
+      <div class="foot">
+        <div>Instanzen<b id="miniInst">2</b></div>
+        <div>Ø CPU<b id="miniCpu">24%</b></div>
+        <div>Requests/s<b id="miniRps">40</b></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section id="idee">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow">Umsetzungsidee</div>
+      <h2>Vom Ansturm zur automatischen Skalierung</h2>
+      <p>Ein Load Generator simuliert viele Besucher. Jeder Request startet eine Fibonacci-Berechnung und belastet die Server – genau dort setzt das Autoscaling an.</p>
+    </div>
+    <div class="flow">
+      <div class="step">
+        <div class="ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M13 2 3 14h9l-1 8 10-12h-9z"/></svg></div>
+        <div class="num">01</div><h3>Load Generator</h3>
+        <p>k6 (oder der Lastgenerator dieser Seite) sendet automatisch viele Requests an die Webapplikation.</p>
+      </div>
+      <div class="step">
+        <div class="ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="12" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M12 7v10M12 9 5 17M12 9l7 8"/></svg></div>
+        <div class="num">02</div><h3>Load Balancer</h3>
+        <p>Der Application Load Balancer verteilt die Anfragen auf alle gesunden Server.</p>
+      </div>
+      <div class="step">
+        <div class="ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg></div>
+        <div class="num">03</div><h3>EC2 &amp; Fibonacci</h3>
+        <p>Jede Instanz berechnet Fibonacci-Zahlen – die CPU-Last steigt mit jedem Request.</p>
+      </div>
+      <div class="step">
+        <div class="ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg></div>
+        <div class="num">04</div><h3>CloudWatch &amp; ASG</h3>
+        <p>CloudWatch erkennt hohe Auslastung, die Auto Scaling Group startet oder stoppt Instanzen.</p>
+      </div>
+    </div>
+    <div class="idea">
+      <div class="note"><b>Scale-out:</b> Überschreitet die durchschnittliche CPU-Auslastung den Schwellenwert, löst ein CloudWatch-Alarm die Auto Scaling Group aus. Neue Instanzen werden über das Launch Template konfiguriert und hinter den Load Balancer gehängt.</div>
+      <div class="note"><b>Scale-in:</b> Sinkt die Auslastung wieder, werden überzählige Instanzen kontrolliert heruntergefahren – so bleibt die Infrastruktur leistungsfähig und kosteneffizient.</div>
+    </div>
+  </div>
+</section>
+
+<section id="fibonacci">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow">Die Webapplikation</div>
+      <h2>Fibonacci-Labor</h2>
+      <p>Mehrere Fibonacci-Berechnungen laufen gleichzeitig – jede mit eigener Zielzahl. Die bewusst rekursive Berechnung erzeugt echte CPU-Last auf dem Server. Bei jedem Ergebnis steht, welche Instanz gerechnet hat.</p>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="title">Parallele Berechnungen</span>
+        <span class="status" id="modeStatus"><span class="dot"></span><span id="modeText">Verbindung wird geprüft …</span></span>
+      </div>
+      <div class="fib-body">
+        <div>
+          <div class="fib-list" id="fibList"></div>
+          <div class="auto-bar">
+            <span class="live-dot"></span>
+            <span id="autoText">Automatischer Durchlauf startet, sobald dieser Bereich sichtbar ist …</span>
+            <span class="countdown"><i id="countdown"></i></span>
+          </div>
+        </div>
+        <aside class="fib-side">
+          <div class="stat"><b id="statRound">0</b><span>Runde</span></div>
+          <div class="stat"><b id="statCount">0</b><span>Berechnungen insgesamt</span></div>
+          <div class="stat"><b id="statTime">–</b><span>Dauer der letzten Runde (parallel)</span></div>
+          <p class="hint" style="margin:0">Jede Runde startet mehrere Berechnungen gleichzeitig mit unterschiedlichen Zielzahlen – so wie der Load Generator es tut.</p>
+        </aside>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="lasttest">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow">Load Generator</div>
+      <h2>Last erzeugen</h2>
+      <p>Für die Live-Demo schickt der Browser laufend Fibonacci-Requests an den Load Balancer. Für richtig hohe Last, die mehrere Instanzen füllt, nehmt ihr k6 (<span class="mono">lasttest.js</span>) – die Verteilung auf die Instanzen seht ihr hier trotzdem.</p>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="title">Browser-Lastgenerator</span>
+        <span class="status" id="lgStatus"><span class="dot"></span><span id="lgStatusText">gestoppt</span></span>
+      </div>
+      <div class="lg-grid">
+        <div class="lg-ctrl">
+          <label class="rng">Parallele Requests: <b id="lgConcL">4</b>
+            <input type="range" id="lgConc" min="1" max="4" value="4">
+          </label>
+          <div class="rng">Fibonacci-Zielzahl: <b id="lgNL">30 – 36</b>
+            <div class="dual">
+              <input type="range" id="lgNMin" min="20" max="40" value="30" aria-label="Kleinste Zielzahl">
+              <input type="range" id="lgNMax" min="20" max="40" value="36" aria-label="Grösste Zielzahl">
+            </div>
+          </div>
+          <div class="lg-actions">
+            <button class="btn btn-accent" id="lgStart">Last starten</button>
+            <button class="btn btn-ghost" id="lgStop" disabled>Stoppen</button>
+          </div>
+          <p class="hint" id="lgHint" style="margin:0">Browser erlauben nur wenige gleichzeitige Verbindungen pro Server – höhere Zielzahlen erzeugen deshalb mehr Last als mehr Requests.</p>
+        </div>
+        <div class="lg-stats">
+          <div class="kpis four">
+            <div class="kpi"><span>Requests/s</span><b id="lgRps">0</b></div>
+            <div class="kpi"><span>Ø Antwortzeit</span><b id="lgMs">–</b></div>
+            <div class="kpi"><span>Requests total</span><b id="lgTotal">0</b></div>
+            <div class="kpi"><span>Fehler</span><b id="lgErr">0</b></div>
+          </div>
+          <div>
+            <div class="dist-head"><span>Antwortende Instanzen · letzte 30 s</span><span id="distSum"></span></div>
+            <div class="dist" id="dist"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="autoscaling">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow" id="asEyebrow">Monitoring · Simulation</div>
+      <h2>Autoscaling in Aktion</h2>
+      <p id="asText">Ein k6-Lasttest läuft automatisch in Wiederholung: Der Besucherandrang steigt, CloudWatch-Alarme lösen Scale-out aus – und in der Ruhephase wieder Scale-in.</p>
+      <div class="mode-note" id="asNote">Simulation – kein Backend erreichbar. Mit <code>node server.js</code> (bzw. auf EC2) zeigt dieser Bereich die echten Instanzen.</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="title" id="asTitle">CloudWatch · CPUUtilization (Average)</span>
+        <span class="status" id="asStatus"><span class="dot"></span><span class="mono" id="simClock">00:00</span></span>
+      </div>
+      <div class="sim-grid">
+        <div class="sim-chart">
+          <canvas id="chart"></canvas>
+          <div class="legend">
+            <span><i style="background:var(--accent)"></i>Ø CPU-Auslastung</span>
+            <span><i style="background:var(--teal)"></i>Laufende Instanzen</span>
+            <span><i style="background:var(--danger);height:1px"></i><span id="legThr">Schwellen 70 % / 30 %</span></span>
+          </div>
+        </div>
+        <div class="sim-ctrl">
+          <div class="kpis">
+            <div class="kpi"><span>Instanzen</span><b id="kInst">2</b></div>
+            <div class="kpi"><span>Ø CPU</span><b id="kCpu">0%</b></div>
+            <div class="kpi"><span>Requests/s</span><b id="kRps">40</b></div>
+            <div class="kpi"><span>Min / Max</span><b id="kMinMax">2 / 8</b></div>
+          </div>
+          <div class="rng"><span id="rpsTitle">Besucherandrang</span>: <b id="rpsLabel">40 req/s</b>
+            <div class="meter"><i id="rpsMeter" style="width:8%"></i></div>
+          </div>
+          <div class="phase">
+            <div class="phase-steps" id="phaseSteps"><span></span><span></span><span></span><span></span></div>
+            <div class="phase-name"><span id="phasePrefix">k6-Lasttest</span>: <b id="phaseName">Ruhephase</b></div>
+          </div>
+          <div class="alarm" id="alarm">Alarm-Status: OK</div>
+        </div>
+      </div>
+      <div class="instances" id="instances"></div>
+      <div class="log" id="log"></div>
+    </div>
+  </div>
+</section>
+
+<section id="stack">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow">Eingesetzte Produkte</div>
+      <h2>Technologie</h2>
+      <p>AWS-Dienste für Betrieb und Skalierung, Terraform für reproduzierbare Infrastruktur.</p>
+    </div>
+    <div class="stack">
+      <div class="tool"><div class="tag">AWS</div><h3>EC2</h3><p>Betreibt die Webapplikation.</p></div>
+      <div class="tool"><div class="tag">AWS</div><h3>Auto Scaling Group</h3><p>Startet und stoppt Instanzen automatisch.</p></div>
+      <div class="tool"><div class="tag">AWS</div><h3>Application Load Balancer</h3><p>Verteilt die Anfragen.</p></div>
+      <div class="tool"><div class="tag">AWS</div><h3>CloudWatch</h3><p>Überwacht die Auslastung.</p></div>
+      <div class="tool"><div class="tag">AWS</div><h3>Launch Template</h3><p>Konfiguriert neue Instanzen.</p></div>
+      <div class="tool"><div class="tag">Lasttest</div><h3>k6</h3><p>Simuliert viele Anfragen.</p></div>
+      <div class="tool"><div class="tag">Web-App</div><h3>HTML, CSS, JS · Node.js</h3><p>Webseite und Fibonacci-Backend.</p></div>
+      <div class="tool"><div class="tag">IaC</div><h3>Terraform</h3><p>Für die Infrastruktur.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="ergebnisse">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow">Geplante Ergebnisse</div>
+      <h2>Bis zur letzten Modulwoche</h2>
+    </div>
+    <ul class="deliv" style="padding:0;margin:0">
+      <li><div><h3>Webapplikation</h3><p>Mehrere Fibonacci-Berechnungen gleichzeitig, mit individuellen Zielzahlen.</p></div></li>
+      <li><div><h3>Auto Scaling Group</h3><p>Konfiguriert mit Skalierungsrichtlinien.</p></div></li>
+      <li><div><h3>Application Load Balancer</h3><p>Verteilt die Last auf alle Instanzen.</p></div></li>
+      <li><div><h3>CloudWatch-Monitoring</h3><p>Metriken und Alarme für die Auslastung.</p></div></li>
+      <li><div><h3>Load Generator</h3><p>Automatisierte Lasttests mit k6.</p></div></li>
+      <li><div><h3>Terraform Sourcecode</h3><p>Die gesamte Infrastruktur als Code.</p></div></li>
+      <li><div><h3>Live-Demonstration</h3><p>Autoscaling live unter Last vorgeführt.</p></div></li>
+      <li><div><h3>Projektdokumentation</h3><p>Aufbau, Konfiguration und Erkenntnisse.</p></div></li>
+    </ul>
+    <div class="goal">
+      <div class="eyebrow">Projektziel</div>
+      <p>Eine skalierbare Cloud-Infrastruktur mit AWS aufbauen und zeigen, wie sich Server bei steigender Belastung automatisch anpassen.</p>
+    </div>
+  </div>
+</section>
+
+<section id="team">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="eyebrow">Projektgruppe</div>
+      <h2>Das Team</h2>
+    </div>
+    <div class="team">
+      <div class="member"><div class="avatar" style="background:#c8692b">AG</div><div><h3>Aline Gasser</h3><p>Projektleitung</p></div></div>
+      <div class="member"><div class="avatar" style="background:#1f7a74">EO</div><div><h3>Erina Osmani</h3><p>Projektleitung</p></div></div>
+      <div class="member"><div class="avatar" style="background:#4b5a8a">LS</div><div><h3>Lara Strähl</h3><p>Projektleitung</p></div></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>Dynamische Skalierung einer Cloud-Webapplikation</span>
+    <span>Aline Gasser · Erina Osmani · Lara Strähl</span>
+  </div>
+</footer>
+
+<script>
+(() => {
+/* ---------- Hilfsfunktionen ---------- */
+const root = document.documentElement;
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(root).getPropertyValue(n).trim();
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fmt = x => Number(x).toLocaleString('de-CH');
+const mmss = s => String(Math.floor(s/60)).padStart(2,'0') + ':' + String(Math.floor(s%60)).padStart(2,'0');
+
+/* ---------- Theme ---------- */
+try { const t = localStorage.getItem('theme'); if (t) root.dataset.theme = t; } catch(e){}
+$('themeBtn').onclick = () => {
+  const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  root.dataset.theme = dark ? 'light' : 'dark';
+  try { localStorage.setItem('theme', root.dataset.theme); } catch(e){}
+  drawChart();
+};
+
+/* ---------- Konfiguration (wird mit den Werten vom Server überschrieben) ---------- */
+// -- 03.12.26 claude: Schwellen und Min/Max kommen vom Server (Umgebungsvariablen), damit sie zu Terraform passen
+const CFG = { maxN: 40, high: 70, low: 30, asgMin: 2, asgMax: 8 };
+let serverMode = false;
+
+/* ---------- Instanzen: Farbe & Kurzname ---------- */
+const PALETTE = ['#c8692b','#1f7a74','#4b5a8a','#9a5b8c','#5f8a2f','#b4433a','#2f7fae','#a07a1a','#6b6f7a','#3d9a8a'];
+const colors = new Map();
+const instColor = id => { if (!colors.has(id)) colors.set(id, PALETTE[colors.size % PALETTE.length]); return colors.get(id); };
+const shortId = id => !id ? '?' : (/^i-[0-9a-f]{8,}$/.test(id) ? 'i-…' + id.slice(-6) : id);
+const chip = id => `<span class="ichip" style="--c:${instColor(id)}" title="${esc(id)}">${esc(shortId(id))}</span>`;
+
+/* ---------- Alle Antworten (für Verteilung und Lastgenerator) ---------- */
+const responses = [];  // {t, inst, ms, ok, src}
+const record = (inst, ms, ok, src) => responses.push({t: Date.now(), inst, ms, ok, src});
+function pruneResponses(){ const lim = Date.now() - 60000; while (responses.length && responses[0].t < lim) responses.shift(); }
+
+async function fibRequest(n, src){
+  const t = performance.now();
+  let r, d = {};
+  try { r = await fetch('/api/fib?n=' + n, {cache: 'no-store'}); d = await r.json().catch(() => ({})); }
+  catch (e) { record(null, performance.now() - t, false, src); throw new Error('Keine Verbindung'); }
+  record(d.instance, performance.now() - t, r.ok, src);
+  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}
+
+async function detectServer(){
+  try {
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 2000);
+    const r = await fetch('/api/health', {signal: ctl.signal, cache: 'no-store'});
+    if (!r.ok) throw 0;
+    const j = await r.json();
+    for (const k of Object.keys(CFG)) if (Number.isFinite(j[k])) CFG[k] = j[k];
+    CFG.maxN = Math.min(CFG.maxN, 42);
+    serverMode = true;
+  } catch(e) { serverMode = false; }
+}
+
+/* ---------- Fibonacci-Labor ---------- */
+const listEl = $('fibList');
+let rows = [];
+
+const workerSrc = `self.onmessage=e=>{const n=e.data,t=performance.now();const f=n=>n<2?n:f(n-1)+f(n-2);const r=f(n);postMessage({result:r,ms:performance.now()-t,instance:'Browser'})}`;
+const workerUrl = URL.createObjectURL(new Blob([workerSrc], {type:'text/javascript'}));
+
+function addRow(n){
+  const el = document.createElement('div');
+  el.className = 'fib-row';
+  el.innerHTML = `<span class="idx"></span>
+    <input type="number" value="${n}" readonly tabindex="-1" aria-label="Zielzahl">
+    <div class="fib-res"><div class="val">–</div><div class="meta">wartet</div><div class="progress"><i></i></div></div>
+    <span class="badge">wartet</span>`;
+  el.style.animationDelay = (rows.length * 0.07) + 's';
+  listEl.appendChild(el);
+  rows.push({el});
+  rows.forEach((r,i) => r.el.querySelector('.idx').textContent = String(i+1).padStart(2,'0'));
+}
+function setRow(r, state, val, metaHtml){
+  const b = r.el.querySelector('.badge'), p = r.el.querySelector('.progress');
+  b.className = 'badge ' + state; p.className = 'progress ' + state;
+  b.textContent = {run:'läuft', done:'fertig', err:'Fehler', '':'wartet'}[state] ?? state;
+  if (val !== undefined) r.el.querySelector('.val').textContent = val;
+  if (metaHtml !== undefined) r.el.querySelector('.meta').innerHTML = metaHtml;
+}
+function compute(n){
+  if (serverMode) return fibRequest(n, 'labor');
+  return new Promise(res => {
+    const w = new Worker(workerUrl);
+    w.onmessage = e => { w.terminate(); res(e.data); };
+    w.postMessage(n);
+  });
+}
+
+let total = 0, round = 0;
+async function runAll(){
+  if (!rows.length) return;
+  const t0 = performance.now();
+  $('statTime').textContent = '…';
+  await Promise.all(rows.map(async r => {
+    const n = parseInt(r.el.querySelector('input').value);
+    setRow(r, 'run', '…', 'F(' + n + ') wird berechnet');
+    try {
+      const d = await compute(n);
+      const where = serverMode ? chip(d.instance) : 'im Browser';
+      setRow(r, 'done', fmt(d.result), `F(${n}) · ${Math.round(d.ms)} ms Rechenzeit · ${where}`);
+    } catch(e) { setRow(r, 'err', 'Fehler', esc(e.message)); }
+    $('statCount').textContent = fmt(++total);
+  }));
+  const s = (performance.now() - t0) / 1000;
+  $('statTime').textContent = s < 1 ? Math.round(s*1000) + ' ms' : s.toFixed(2) + ' s';
+}
+
+// -- 26.11.26 claude: Automatischer Durchlauf, sobald der Bereich sichtbar ist (Runden mit zufälligen Zielzahlen)
+const PAUSE_MS = 4000;
+let fibVisible = false, fibBusy = false, fibTimer = null;
+const randTargets = () => {
+  const k = 3 + Math.floor(Math.random() * 3);                         // 3–5 Berechnungen
+  const hi = Math.min(serverMode ? 39 : 36, CFG.maxN);
+  return Array.from({length:k}, () => 28 + Math.floor(Math.random() * (hi - 27)));
+};
+function loadRound(){ rows = []; listEl.innerHTML = ''; randTargets().forEach(addRow); }
+async function fibLoop(){
+  if (fibBusy || !fibVisible) return;
+  fibBusy = true;
+  $('statRound').textContent = ++round;
+  $('autoText').textContent = `Runde ${round}: ${rows.length} Berechnungen laufen parallel …`;
+  const cd = $('countdown'); cd.style.transition = 'none'; cd.style.width = '0';
+  await runAll();
+  fibBusy = false;
+  $('autoText').textContent = `Runde ${round} abgeschlossen – nächste Runde startet gleich`;
+  requestAnimationFrame(() => { cd.style.transition = `width ${PAUSE_MS}ms linear`; cd.style.width = '100%'; });
+  fibTimer = setTimeout(() => { fibTimer = null; if (fibVisible) { loadRound(); fibLoop(); } }, PAUSE_MS);
+}
+
+/* ---------- Browser-Lastgenerator ---------- */
+// -- 03.12.26 claude: schickt laufend Fibonacci-Requests an den Load Balancer (nur mit Backend)
+const lg = { running: false, workers: 0, conc: 4, nMin: 30, nMax: 36, total: 0, errors: 0 };
+async function lgWorker(){
+  while (lg.running && lg.workers <= lg.conc) {
+    const n = lg.nMin + Math.floor(Math.random() * (lg.nMax - lg.nMin + 1));
+    try { await fibRequest(n, 'lg'); }
+    catch(e) { lg.errors++; await sleep(300); }
+    lg.total++;
+  }
+  lg.workers--;   // im selben Tick wie die Prüfung oben -> genau so viele Worker wie eingestellt
+}
+function lgSpawn(){ while (lg.running && lg.workers < lg.conc) { lg.workers++; lgWorker(); } }
+function lgSetRunning(on, quiet){
+  lg.running = on && serverMode;
+  if (lg.running) lgSpawn();
+  $('lgStart').disabled = lg.running || !serverMode;
+  $('lgStop').disabled = !lg.running;
+  $('lgStatus').className = 'status' + (lg.running ? ' run' : '');
+  $('lgStatusText').textContent = !serverMode ? 'kein Backend' : lg.running ? `läuft · ${lg.conc} parallel` : 'gestoppt';
+  log(lg.running ? `Browser-Lastgenerator gestartet (${lg.conc} parallel, F(${lg.nMin}–${lg.nMax}))` : 'Browser-Lastgenerator gestoppt', quiet || !serverMode);
+}
+$('lgStart').onclick = () => lgSetRunning(true);
+$('lgStop').onclick = () => lgSetRunning(false);
+$('lgConc').oninput = e => {
+  lg.conc = +e.target.value; $('lgConcL').textContent = lg.conc;
+  if (lg.running) { lgSpawn(); $('lgStatusText').textContent = `läuft · ${lg.conc} parallel`; }
+};
+function lgRange(e){
+  let a = +$('lgNMin').value, b = +$('lgNMax').value;
+  const hi = Math.min(40, CFG.maxN);
+  if (a > b) { if (e && e.target.id === 'lgNMin') b = a; else a = b; }
+  a = Math.min(a, hi); b = Math.min(b, hi);
+  $('lgNMin').value = a; $('lgNMax').value = b;
+  lg.nMin = a; lg.nMax = b;
+  $('lgNL').textContent = a === b ? String(a) : `${a} – ${b}`;
+}
+$('lgNMin').oninput = lgRange; $('lgNMax').oninput = lgRange;
+
+function updateLg(){
+  const now = Date.now(), lim = now - 5000;
+  const recent = responses.filter(r => r.src === 'lg' && r.t >= lim);
+  const ok = recent.filter(r => r.ok);
+  const span = Math.min(5, (now - (recent[0]?.t ?? now)) / 1000 + 1);
+  $('lgRps').textContent = recent.length ? (recent.length / Math.max(1, span)).toFixed(1) : '0';
+  $('lgMs').textContent = ok.length ? Math.round(ok.reduce((s,r) => s + r.ms, 0) / ok.length) + ' ms' : '–';
+  $('lgTotal').textContent = fmt(lg.total);
+  $('lgErr').textContent = fmt(lg.errors);
+}
+function renderDist(){
+  const lim = Date.now() - 30000, counts = new Map();
+  let sum = 0;
+  for (const r of responses) if (r.t >= lim && r.ok && r.inst && r.src !== 'stats') { counts.set(r.inst, (counts.get(r.inst) || 0) + 1); sum++; }
+  $('distSum').textContent = sum ? `${fmt(sum)} Antworten · ${counts.size} Instanz${counts.size === 1 ? '' : 'en'}` : '';
+  if (!sum) {
+    $('dist').innerHTML = `<div class="empty">${serverMode ? 'Noch keine Antworten – Last starten oder zum Fibonacci-Labor scrollen.' : 'Nur mit Backend verfügbar – lokal <span class="mono">node server.js</span> starten und <span class="mono">http://localhost:8080</span> öffnen.'}</div>`;
+    return;
+  }
+  $('dist').innerHTML = [...counts].sort((a,b) => b[1] - a[1]).map(([id, c]) =>
+    `<div class="dist-row">${chip(id)}<div class="dist-bar"><i style="width:${(c/sum*100).toFixed(1)}%;background:${instColor(id)}"></i></div><span class="mono">${Math.round(c/sum*100)} %</span></div>`).join('');
+}
+
+/* ---------- Autoscaling: gemeinsamer Zustand ---------- */
+let tick = 0, rps = 0, peakRps = 50;
+let inst = [];       // {id, state:'running'|'pending'|'draining', cpu, sub?}
+let hist = [];       // {cpu, n}
+let HIST = 90;       // Simulation: 90 s, Live: 10 min
+
+function log(msg, silent){
+  if (silent) return;
+  const l = $('log');
+  const d = document.createElement('div'); d.innerHTML = `<span>${mmss(tick)}</span>  ${msg}`;
+  l.prepend(d); while (l.children.length > 60) l.lastChild.remove();
+}
+function updateRpsLabel(max){
+  $('rpsLabel').textContent = (rps < 10 && rps % 1 ? rps.toFixed(1) : Math.round(rps)) + ' req/s';
+  $('rpsMeter').style.width = Math.max(4, Math.min(100, rps / max * 100)) + '%';
+}
+function setPhase(i, name){
+  $('phaseName').textContent = name;
+  [...$('phaseSteps').children].forEach((s, k) => s.classList.toggle('on', i >= 0 && k <= i));
+}
+
+/* ---------- Simulation (ohne Backend) ---------- */
+const CAP = 80, BOOT = 5, COOLDOWN = 8;   // CAP = req/s pro Instanz bei 100 % CPU
+let cooldown = 0, highCnt = 0, lowCnt = 0, testPlan = null, nextTest = 4, testNr = 0;
+const newId = () => 'i-0' + Math.random().toString(16).slice(2, 9);
+
+function simStep(){
+  tick++;
+  const MIN = CFG.asgMin, MAX = CFG.asgMax, HIGH = CFG.high, LOW = CFG.low;
+  // -- 26.11.26 claude: k6-Lasttest startet automatisch und wiederholt sich nach einer Ruhephase
+  if (!testPlan && tick >= nextTest) { testPlan = tick; log(`Lasttest #${++testNr} gestartet: k6 ramping-arrival-rate → 400 req/s`); }
+  if (testPlan) {
+    const t = tick - testPlan;
+    rps = t < 20 ? 40 + t*18 : t < 45 ? 400 : t < 65 ? 400 - (t-45)*18 : 40;
+    if (t < 20) setPhase(0, 'Ramp-up');
+    else if (t < 45) setPhase(1, 'Spitzenlast');
+    else if (t < 65) setPhase(2, 'Ramp-down');
+    if (t >= 65) { testPlan = null; nextTest = tick + 30; log('Lasttest beendet – Ruhephase'); }
+    rps = Math.round(rps/10)*10;
+  } else {
+    rps = Math.max(10, Math.round((40 + (Math.random() - .5) * 20) / 10) * 10);
+    setPhase(3, 'Ruhephase · nächster Test in ' + Math.max(0, nextTest - tick) + ' s');
+  }
+  updateRpsLabel(450);
+  inst.forEach(i => { if (i.state === 'pending' && --i.boot <= 0) { i.state = 'running'; log(`${i.id} InService – beim Load Balancer registriert`); } });
+  inst = inst.filter(i => !(i.state === 'draining' && --i.boot <= 0));
+  const running = inst.filter(i => i.state === 'running');
+  const noise = () => (Math.random() - .5) * 6;
+  const target = Math.min(100, rps / (running.length * CAP) * 100);
+  running.forEach(i => i.cpu = Math.max(2, Math.min(100, i.cpu + (target - i.cpu) * .45 + noise())));
+  inst.filter(i => i.state !== 'running').forEach(i => i.cpu = Math.max(0, i.cpu * .5));
+  const avg = running.reduce((s,i) => s + i.cpu, 0) / running.length;
+
+  if (cooldown > 0) cooldown--;
+  highCnt = avg > HIGH ? highCnt + 1 : 0;
+  lowCnt  = avg < LOW  ? lowCnt + 1  : 0;
+  const alarm = $('alarm');
+  if (avg > HIGH) { alarm.className = 'alarm high'; alarm.textContent = `ALARM: CPU > ${HIGH} % (${highCnt}/3 Datenpunkte)`; }
+  else if (avg < LOW && running.length > MIN) { alarm.className = 'alarm low'; alarm.textContent = `ALARM: CPU < ${LOW} % (${lowCnt}/6 Datenpunkte)`; }
+  else { alarm.className = 'alarm'; alarm.textContent = 'Alarm-Status: OK'; }
+
+  const active = inst.filter(i => i.state !== 'draining').length;
+  if (highCnt >= 3 && cooldown === 0 && active < MAX) {
+    const add = Math.min(MAX - active, avg > 90 ? 2 : 1);
+    for (let k = 0; k < add; k++) { const n = {id:newId(), state:'pending', boot:BOOT, cpu:0}; inst.push(n); log(`Scale-out: starte ${n.id} (Launch Template)`); }
+    cooldown = COOLDOWN; highCnt = 0;
+  } else if (lowCnt >= 6 && cooldown === 0 && running.length > MIN && !inst.some(i => i.state === 'pending')) {
+    const v = running[running.length - 1]; v.state = 'draining'; v.boot = 3;
+    log(`Scale-in: beende ${v.id}`); cooldown = COOLDOWN; lowCnt = 0;
+  }
+  hist.push({cpu:avg, n:running.length}); if (hist.length > HIST) hist.shift();
+  render(avg, running.length);
+}
+
+/* ---------- Live-Monitoring (mit Backend) ---------- */
+// -- 03.12.26 claude: fragt /api/stats über den Load Balancer ab. Jede Antwort kommt von irgendeiner Instanz,
+//    so werden mit der Zeit alle Instanzen sichtbar – auch neue, sobald der ALB sie als gesund registriert.
+const live = new Map();
+let polling = false, highSince = null, lowSince = null, liveTicks = 0;
+
+function upsert(s){
+  if (!s || !s.instance) return;
+  const now = Date.now();
+  let e = live.get(s.instance);
+  if (!e) {
+    e = {id: s.instance, first: now};
+    live.set(s.instance, e);
+    log(liveTicks > 3 ? `<b>Neue Instanz</b> ${chip(s.instance)} antwortet${s.az ? ' (' + esc(s.az) + ')' : ''} – vom Load Balancer registriert`
+                      : `Instanz ${chip(s.instance)} gefunden${s.az ? ' (' + esc(s.az) + ')' : ''}`);
+  } else if (e.gone) log(`${chip(s.instance)} antwortet wieder`);
+  Object.assign(e, {cpu: s.cpu, rps: s.rps, active: s.active, queued: s.queued, workers: s.workers, az: s.az, type: s.instanceType, draining: s.draining, last: now, gone: false});
+}
+async function pollStats(){
+  if (polling) return;
+  polling = true;
+  const k = live.size > 3 ? 3 : 2;
+  await Promise.all(Array.from({length: k}, async () => {
+    try {
+      const ctl = new AbortController(); setTimeout(() => ctl.abort(), 4000);
+      const r = await fetch('/api/stats', {cache: 'no-store', signal: ctl.signal});
+      if (r.ok) upsert(await r.json());
+    } catch(e) {}
+  }));
+  polling = false;
+}
+const dur = ms => { const s = Math.round(ms/1000); return s < 60 ? s + ' s' : Math.floor(s/60) + ' min ' + (s%60) + ' s'; };
+
+function liveStep(){
+  tick++; liveTicks++;
+  pollStats();
+  pruneResponses();
+  const now = Date.now();
+  // Fibonacci-Antworten zeigen ebenfalls, dass eine Instanz lebt
+  for (const r of responses) if (r.ok && r.inst && live.has(r.inst) && r.t > (live.get(r.inst).last || 0)) live.get(r.inst).last = r.t;
+  for (const e of live.values()) {
+    const age = now - e.last;
+    if (!e.gone && age > 20000) { e.gone = true; log(`${chip(e.id)} antwortet nicht mehr – Scale-in oder ungesund`); }
+    if (age > 60000) live.delete(e.id);
+  }
+  const running = [...live.values()].filter(e => !e.gone);
+  const n = running.length;
+  const avg = n ? running.reduce((s,e) => s + (e.cpu || 0), 0) / n : 0;
+  rps = running.reduce((s,e) => s + (e.rps || 0), 0);
+  peakRps = Math.max(peakRps, rps * 1.2);
+  updateRpsLabel(peakRps);
+
+  const alarm = $('alarm');
+  if (n && avg > CFG.high) {
+    highSince ??= now; lowSince = null;
+    alarm.className = 'alarm high';
+    alarm.textContent = `Ø CPU ${Math.round(avg)} % > ${CFG.high} % seit ${dur(now - highSince)} – CloudWatch-Alarm löst Scale-out aus`;
+  } else if (n > CFG.asgMin && avg < CFG.low) {
+    lowSince ??= now; highSince = null;
+    alarm.className = 'alarm low';
+    alarm.textContent = `Ø CPU ${Math.round(avg)} % < ${CFG.low} % seit ${dur(now - lowSince)} – CloudWatch-Alarm löst Scale-in aus`;
+  } else {
+    highSince = lowSince = null;
+    alarm.className = 'alarm';
+    alarm.textContent = n ? 'Alarm-Status: OK' : 'Warte auf Daten vom Load Balancer …';
+  }
+  $('phaseName').textContent = lg.running ? `läuft · ${lg.conc} parallel` : 'aus – k6 oder „Last erzeugen“ starten';
+
+  inst = [...live.values()].sort((a,b) => a.first - b.first).map(e => ({
+    id: e.id, state: e.gone ? 'draining' : 'running', cpu: e.gone ? 0 : (e.cpu || 0),
+    sub: e.gone ? 'antwortet nicht' : `${e.type ? e.type + ' · ' : ''}${e.active ?? 0}/${e.workers ?? '?'} Threads${e.queued ? ' · ' + e.queued + ' wartend' : ''}`
+  }));
+  const firstAz = running.find(e => e.az)?.az;
+  if (firstAz) $('heroRegion').textContent = firstAz.replace(/[a-z]$/, '');
+
+  hist.push({cpu: avg, n}); if (hist.length > HIST) hist.shift();
+  render(avg, n);
+  updateLg();
+  renderDist();
+}
+
+/* ---------- Darstellung ---------- */
+function render(avg, n){
+  const HIGH = CFG.high;
+  const r = rps < 10 && rps % 1 ? rps.toFixed(1) : Math.round(rps);
+  $('kInst').textContent = n;
+  $('kCpu').textContent = Math.round(avg) + '%';
+  $('kRps').textContent = r;
+  $('simClock').textContent = serverMode ? 'live · ' + mmss(tick) : mmss(tick);
+  $('miniInst').textContent = n;
+  $('miniCpu').textContent = Math.round(avg) + '%';
+  $('miniRps').textContent = r;
+  // Instanz-Karten
+  $('instances').innerHTML = inst.length ? inst.map(i => {
+    const col = i.cpu > HIGH ? 'var(--danger)' : i.cpu > 50 ? 'var(--accent)' : 'var(--teal)';
+    const st = i.state === 'pending' ? 'startet …' : i.state === 'draining' ? 'wird beendet' : 'InService · ' + Math.round(i.cpu) + '%';
+    const border = serverMode ? `style="border-left-color:${instColor(i.id)}"` : '';
+    return `<div class="inst ${i.state}" ${border}><div class="id" title="${esc(i.id)}">${esc(serverMode ? shortId(i.id) : i.id)}</div><div class="st">${st}</div><div class="cpu"><i style="width:${i.cpu}%;background:${col}"></i></div>${i.sub ? `<div class="sub">${esc(i.sub)}</div>` : ''}</div>`;
+  }).join('') : '<div class="empty">Noch keine Instanz hat geantwortet …</div>';
+  // Hero-Balken (eine Säule pro möglicher Instanz)
+  const mb = $('miniBars');
+  if (mb.children.length !== CFG.asgMax) { mb.innerHTML = ''; for (let k = 0; k < CFG.asgMax; k++) mb.insertAdjacentHTML('beforeend', '<div class="mini-bar"><i></i></div>'); }
+  [...mb.children].forEach((b, k) => {
+    const i = inst[k];
+    b.classList.toggle('off', !i || i.state !== 'running');
+    b.style.height = (i ? 40 + (i.state === 'running' ? 60 : 20) : 30) + '%';
+    b.firstChild.style.height = (i ? i.cpu : 0) + '%';
+  });
+  drawChart();
+}
+
+const cv = $('chart'), ctx = cv.getContext('2d');
+function drawChart(){
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return;
+  if (cv.width !== w*dpr || cv.height !== h*dpr) { cv.width = w*dpr; cv.height = h*dpr; }
+  ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+  const MAX = CFG.asgMax, L = 34, R = 30, T = 10, B = 22, pw = w - L - R, ph = h - T - B;
+  const y = v => T + ph * (1 - v/100), yi = v => T + ph * (1 - v/MAX);
+  ctx.font = '11px Inter, sans-serif'; ctx.fillStyle = css('--muted'); ctx.strokeStyle = css('--line'); ctx.lineWidth = 1;
+  [0,25,50,75,100].forEach(v => { ctx.beginPath(); ctx.moveTo(L, y(v)); ctx.lineTo(w-R, y(v)); ctx.stroke(); ctx.textAlign='right'; ctx.fillText(v+'%', L-6, y(v)+4); });
+  const st = Math.max(1, Math.ceil(MAX / 4));
+  ctx.textAlign = 'left'; for (let v = 0; v <= MAX; v += st) ctx.fillText(v, w-R+8, yi(v)+4);
+  ctx.textAlign = 'left'; ctx.fillText('−' + (HIST >= 120 ? HIST/60 + ' min' : HIST + ' s'), L, h - 4);
+  ctx.textAlign = 'right'; ctx.fillText('jetzt', w - R, h - 4);
+  ctx.setLineDash([4,4]); ctx.strokeStyle = css('--danger'); ctx.lineWidth = 1.5;
+  [CFG.high, CFG.low].forEach(v => { ctx.beginPath(); ctx.moveTo(L, y(v)); ctx.lineTo(w-R, y(v)); ctx.stroke(); });
+  ctx.setLineDash([]);
+  if (hist.length < 2) return;
+  const x = k => L + pw * ((HIST - hist.length + k) / (HIST - 1));
+  // Instanzen (Treppe, Fläche)
+  ctx.beginPath(); ctx.moveTo(x(0), yi(0));
+  hist.forEach((p,k) => { ctx.lineTo(x(k), yi(p.n)); if (k < hist.length-1) ctx.lineTo(x(k+1), yi(p.n)); });
+  ctx.lineTo(x(hist.length-1), yi(0)); ctx.closePath();
+  ctx.fillStyle = css('--teal-soft'); ctx.fill();
+  ctx.beginPath(); hist.forEach((p,k) => { k ? ctx.lineTo(x(k), yi(p.n)) : ctx.moveTo(x(k), yi(p.n)); if (k < hist.length-1) ctx.lineTo(x(k+1), yi(p.n)); });
+  ctx.strokeStyle = css('--teal'); ctx.lineWidth = 2; ctx.stroke();
+  // CPU-Linie
+  ctx.beginPath(); hist.forEach((p,k) => k ? ctx.lineTo(x(k), y(p.cpu)) : ctx.moveTo(x(k), y(p.cpu)));
+  ctx.strokeStyle = css('--accent'); ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.stroke();
+  const last = hist[hist.length-1];
+  ctx.beginPath(); ctx.arc(x(hist.length-1), y(last.cpu), 4, 0, 7); ctx.fillStyle = css('--accent'); ctx.fill();
+}
+window.addEventListener('resize', drawChart);
+
+/* ---------- Start: Modus wählen ---------- */
+function applyMode(){
+  $('kMinMax').textContent = `${CFG.asgMin} / ${CFG.asgMax}`;
+  $('legThr').textContent = `Schwellen ${CFG.high} % / ${CFG.low} %`;
+  $('lgNMin').max = $('lgNMax').max = Math.min(40, CFG.maxN);
+  lgRange();
+  const st = $('modeStatus');
+  if (serverMode) {
+    st.classList.add('server');
+    $('modeText').textContent = 'Server-Modus · rechnet auf den EC2-Instanzen';
+    $('heroMode').textContent = 'Auto Scaling Group · live';
+    $('asEyebrow').textContent = 'Monitoring · Live-Daten';
+    $('asText').textContent = 'Die Seite fragt laufend /api/stats beim Load Balancer ab. Jede Antwort kommt von einer der Instanzen – neue Instanzen erscheinen hier, sobald die Auto Scaling Group sie gestartet und der Load Balancer sie als gesund registriert hat.';
+    $('asNote').innerHTML = 'Hinweis: CloudWatch misst im 1-Minuten-Takt und der Alarm braucht mehrere Datenpunkte. Scale-out sieht man deshalb nach ca. 2–4 Minuten, Scale-in nach 5–10 Minuten.';
+    $('asTitle').textContent = 'Live · CPU-Auslastung der Instanzen';
+    $('asStatus').classList.add('live');
+    $('rpsTitle').textContent = 'Requests/s (alle Instanzen)';
+    $('phasePrefix').textContent = 'Browser-Lastgenerator';
+    $('phaseSteps').classList.add('hidden');
+    HIST = 600;
+    lgSetRunning(false, true);
+    log('Live-Modus: Backend erreichbar, Instanzen werden über den Load Balancer abgefragt');
+    liveStep(); setInterval(liveStep, 1000);
+  } else {
+    $('modeText').textContent = 'Browser-Modus (kein Backend erreichbar)';
+    $('lgHint').innerHTML = 'Kein Backend erreichbar. Lokal mit <span class="mono">node server.js</span> starten und <span class="mono">http://localhost:8080</span> öffnen – auf EC2 läuft es automatisch.';
+    $('lgStatusText').textContent = 'kein Backend';
+    $('lgStart').disabled = true;
+    $('lgConc').disabled = $('lgNMin').disabled = $('lgNMax').disabled = true;
+    renderDist();
+    for (let i = 0; i < CFG.asgMin; i++) inst.push({id:newId(), state:'running', boot:0, cpu:0});
+    log(`Auto Scaling Group bereit – Min ${CFG.asgMin} / Max ${CFG.asgMax} Instanzen`);
+    simStep(); setInterval(simStep, 1000);
+  }
+}
+
+detectServer().then(() => {
+  applyMode();
+  loadRound();
+  new IntersectionObserver(es => {
+    fibVisible = es[0].isIntersecting;
+    if (fibVisible && !fibBusy && !fibTimer) { if (round) loadRound(); fibLoop(); }
+  }, {threshold: .25}).observe($('fibonacci'));
+});
+
+/* ---------- Scroll-Animationen ---------- */
+document.querySelectorAll('.sec-head, .panel, .idea, .goal').forEach(e => e.classList.add('reveal'));
+document.querySelectorAll('.flow, .stack, .deliv, .team, .chips').forEach(e => e.classList.add('stagger'));
+const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }), {threshold: .12});
+document.querySelectorAll('.reveal, .stagger').forEach(e => io.observe(e));
+})();
+</script>
+</body>
+</html>

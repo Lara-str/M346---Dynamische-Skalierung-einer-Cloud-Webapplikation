@@ -1,0 +1,13 @@
+{
+  "name": "scalelab-dynamische-skalierung",
+  "version": "1.0.0",
+  "description": "Fibonacci-Webapplikation für die Autoscaling-Demo (EC2, ALB, Auto Scaling Group, CloudWatch)",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
