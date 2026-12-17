@@ -962,7 +962,10 @@ function applyMode(){
     $('phasePrefix').textContent = 'Browser-Lastgenerator';
     $('phaseSteps').classList.add('hidden');
     HIST = 600;
-    lgSetRunning(false, true);
+    // -- 17.12.26 eo/claude: Last startet automatisch beim Öffnen der Seite; mit ?auto=0 in der Adresse ausgeschaltet
+    const autoLast = new URLSearchParams(location.search).get('auto') !== '0';
+    lgSetRunning(autoLast, true);
+    if (autoLast) log(`Browser-Lastgenerator automatisch gestartet (${lg.conc} parallel, F(${lg.nMin}–${lg.nMax}))`);
     log('Live-Modus: Backend erreichbar, Instanzen werden über den Load Balancer abgefragt');
     liveStep(); setInterval(liveStep, 1000);
   } else {
